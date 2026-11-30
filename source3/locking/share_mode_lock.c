@@ -594,7 +594,7 @@ static struct share_mode_data *parse_share_mode_data(
 	const uint8_t *buf,
 	size_t buflen)
 {
-	struct share_mode_dataB data_blob;
+	struct share_mode_dataB data_blob = {};
 	struct share_mode_data *d = NULL;
 	struct file_id_buf idbuf;
 	enum ndr_err_code ndr_err;
@@ -1773,6 +1773,11 @@ static void share_mode_forall_dump_fn(
 	ok = locking_tdb_data_parse(&ltdb, data, datalen);
 	if (!ok) {
 		DBG_DEBUG("locking_tdb_data_get() failed\n");
+		return;
+	}
+
+	if (ltdb.share_mode_data_len == 0) {
+		DBG_DEBUG("Empty record, ignore\n");
 		return;
 	}
 

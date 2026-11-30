@@ -24,6 +24,7 @@
 #include "smbd/smbd.h"
 #include "smbd/globals.h"
 #include "smbd/smbXsrv_open.h"
+#include "smbd/scavenger.h"
 #include "../libcli/smb/smb_common.h"
 #include "../librpc/gen_ndr/ndr_security.h"
 #include "../librpc/gen_ndr/ndr_smb2_lease_struct.h"
@@ -696,8 +697,7 @@ struct smbd_smb2_create_state {
 	uint64_t allocation_size;
 	struct GUID _create_guid;
 	struct GUID *create_guid;
-	struct GUID _purge_create_guid;
-	struct GUID *purge_create_guid;
+	bool purge_replay_cache;
 	bool update_open;
 	bool durable_requested;
 	uint32_t durable_timeout_msec;
@@ -707,7 +707,6 @@ struct smbd_smb2_create_state {
 	struct smb2_lease lease;
 	struct smb2_lease *lease_ptr;
 	ssize_t lease_len;
-	bool need_replay_cache;
 	struct smbXsrv_open *op;
 	NTTIME twrp_time;
 
@@ -744,6 +743,7 @@ struct smbd_smb2_create_state {
 
 static void smbd_smb2_create_purge_replay_cache(struct tevent_req *req,
 						const char *caller_func);
+static void smbd_smb2_create_release_recreated(struct tevent_req *req);
 
 static void smbd_smb2_create_cleanup(struct tevent_req *req,
 				     enum tevent_req_state req_state)
@@ -928,6 +928,13 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 		.in_create_options = _in_create_options,
 	};
 
+	/*
+	 * smb2req is shared by all creates of a compound request, don't let
+	 * this create pick up the create GUID of a previous one.
+	 * smbd_smb2_cc_before_exec_dhc2q() sets it again.
+	 */
+	smb2req->create_guid = NULL;
+
 	smb1req = smbd_smb2_fake_smb_request(smb2req, NULL);
 	if (tevent_req_nomem(smb1req, req)) {
 		return tevent_req_post(req, state->ev);
@@ -950,9 +957,15 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 		state->request_time = old_state->request_time;
 		state->open_rec = talloc_move(state, &old_state->open_rec);
 		state->open_was_deferred = old_state->open_was_deferred;
-		state->_purge_create_guid = old_state->_purge_create_guid;
-		state->purge_create_guid = old_state->purge_create_guid;
-		old_state->purge_create_guid = NULL;
+		/*
+		 * This is the same request, so it carries the same create
+		 * GUID. Take it over right away: purge_replay_cache refers
+		 * to it, and it is needed before the create context is
+		 * parsed again in smbd_smb2_cc_before_exec_dhc2q().
+		 */
+		state->_create_guid = old_state->_create_guid;
+		state->purge_replay_cache = old_state->purge_replay_cache;
+		old_state->purge_replay_cache = false;
 	}
 
 	TALLOC_FREE(smb2req->subreq);
@@ -1149,6 +1162,7 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 		    state->op->global->persistent &&
 		    !state->persistent_requested)
 		{
+			smbd_smb2_create_release_recreated(req);
 			tevent_req_nterror(req, NT_STATUS_INVALID_PARAMETER);
 			return tevent_req_post(req, state->ev);
 		}
@@ -1156,6 +1170,7 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 		if (state->op->global->persistent &&
 		    !state->persistent_requested)
 		{
+			smbd_smb2_create_release_recreated(req);
 			tevent_req_nterror(req, NT_STATUS_OBJECT_NAME_NOT_FOUND);
 			return tevent_req_post(req, state->ev);
 		}
@@ -1163,6 +1178,7 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 		if (!state->op->global->persistent &&
 		    state->persistent_requested)
 		{
+			smbd_smb2_create_release_recreated(req);
 			tevent_req_nterror(req, NT_STATUS_INVALID_PARAMETER);
 			return tevent_req_post(req, state->ev);
 		}
@@ -1184,7 +1200,7 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 				   nt_errstr(status),
 				   nt_errstr(return_status));
 
-			TALLOC_FREE(state->op);
+			smbd_smb2_create_release_recreated(req);
 			tevent_req_nterror(req, return_status);
 			return tevent_req_post(req, state->ev);
 		}
@@ -1395,6 +1411,35 @@ static struct tevent_req *smbd_smb2_create_send(TALLOC_CTX *mem_ctx,
 	return req;
 }
 
+/*
+ * Give back an open that smb2srv_open_recreate() handed us but that we are not
+ * going to use after all.
+ *
+ * Freeing it runs smbXsrv_open_destructor(), which stores the open record as
+ * disconnected again, so the handle stays reconnectable and the open slot is
+ * given back to the table. Ask the scavenger to clean it up once the durable
+ * timeout expires, as nothing else would.
+ */
+static void smbd_smb2_create_release_recreated(struct tevent_req *req)
+{
+	struct smbd_smb2_create_state *state = tevent_req_data(
+		req, struct smbd_smb2_create_state);
+	uint64_t open_persistent_id;
+	struct file_id file_id = {};
+	uint32_t name_hash;
+
+	open_persistent_id = state->op->global->open_persistent_id;
+	file_id = state->op->global->file_id;
+	name_hash = state->op->global->name_hash;
+
+	TALLOC_FREE(state->op);
+
+	scavenger_schedule_disconnected(state->smb1req->conn->sconn->msg_ctx,
+					open_persistent_id,
+					&file_id,
+					name_hash);
+}
+
 static void smbd_smb2_create_purge_replay_cache(struct tevent_req *req,
 						const char *caller_func)
 {
@@ -1402,22 +1447,22 @@ static void smbd_smb2_create_purge_replay_cache(struct tevent_req *req,
 		req, struct smbd_smb2_create_state);
 	NTSTATUS status;
 
-	if (state->purge_create_guid == NULL) {
+	if (!state->purge_replay_cache) {
 		return;
 	}
 
 	status = smbXsrv_open_purge_replay_cache(state->smb2req->xconn->client,
-						 state->purge_create_guid);
+						 &state->_create_guid);
 	if (!NT_STATUS_IS_OK(status)) {
 		struct GUID_txt_buf buf;
 
 		D_ERR("%s: smbXsrv_open_purge_replay_cache(%s) %s\n",
 		      caller_func,
-		      GUID_buf_string(state->purge_create_guid, &buf),
+		      GUID_buf_string(&state->_create_guid, &buf),
 		      nt_errstr(status));
 	}
 
-	state->purge_create_guid = NULL;
+	state->purge_replay_cache = false;
 }
 
 static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
@@ -1468,12 +1513,6 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
 	 * we need to store the create_guid later
 	 */
 	state->update_open = true;
-
-	/*
-	 * And we need to create a cache for replaying the
-	 * create.
-	 */
-	state->need_replay_cache = true;
 
 	/*
 	 * durable handle v2 request processed below
@@ -1530,6 +1569,15 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
 		return;
 	}
 
+	if (GUID_all_zero(state->create_guid)) {
+		/*
+		 * An open without a create GUID gets no replay-cache record,
+		 * see smbXsrv_open_set_replay_cache(), so don't reserve one.
+		 */
+		state->replay_operation = false;
+		return;
+	}
+
 	status = smb2srv_open_lookup_replay_cache(smb2req->xconn,
 						  smb2req->session,
 						  *state->create_guid,
@@ -1550,8 +1598,7 @@ static void smbd_smb2_cc_before_exec_dhc2q(struct tevent_req *req)
 		 * in order to cleanup.
 		 */
 		SMB_ASSERT(state->op == NULL);
-		state->_purge_create_guid = state->_create_guid;
-		state->purge_create_guid = &state->_purge_create_guid;
+		state->purge_replay_cache = true;
 		state->replay_operation = false;
 	} else if (NT_STATUS_EQUAL(status, NT_STATUS_FILE_NOT_AVAILABLE)) {
 		tevent_req_nterror(req, status);
@@ -1923,6 +1970,8 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
 	{
 		state->update_open = true;
 
+		state->op->global->file_id = state->result->file_id;
+		state->op->global->name_hash = state->result->name_hash;
 		state->op->global->durable = true;
 		state->op->global->durable_timeout_msec = state->durable_timeout_msec;
 		if (S_ISDIR(state->result->fsp_name->st.st_ex_mode)) {
@@ -1935,11 +1984,6 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
 	}
 
 	if (state->update_open) {
-		state->op->global->create_guid = state->_create_guid;
-		if (state->need_replay_cache) {
-			state->op->flags |= SMBXSRV_OPEN_NEED_REPLAY_CACHE;
-		}
-
 		status = smbXsrv_open_update(state->op);
 		DEBUG(10, ("smb2_create_send: smbXsrv_open_update "
 			   "returned %s\n",
@@ -1949,10 +1993,26 @@ static void smbd_smb2_create_after_exec(struct tevent_req *req)
 		}
 
 		/*
+		 * The open record is stored, so the replay cache may now
+		 * point at it instead of holding the in-progress marker. A
+		 * reconnect only takes note of an existing record in
+		 * smb2srv_open_recreate().
+		 */
+		if (!state->do_durable_reconnect && !state->replay_reconnect) {
+			status = smbXsrv_open_set_replay_cache(state->op);
+			if (!NT_STATUS_IS_OK(status)) {
+				DBG_ERR("smbXsrv_open_set_replay_cache "
+					"failed: %s\n",
+					nt_errstr(status));
+				goto fail;
+			}
+		}
+
+		/*
 		 * We should not purge the replay cache anymore
 		 * as it's attached to the smbXsrv_open record now.
 		 */
-		state->purge_create_guid = NULL;
+		state->purge_replay_cache = false;
 	}
 
 	if (state->dhnq != NULL && state->op->global->durable) {
