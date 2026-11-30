@@ -676,11 +676,18 @@ sub setup_clusteredmember
 	for (my $i=0; $i<@retvals; $i++) {
 		my $node_provision = $retvals[$i];
 		my $ok;
+
+		# The one-time setup is only needed on node 0,
+		# as the group mapping database is shared
+		# between the nodes via ctdb.
+		my $finish_setup = ($i == 0) ? "yes" : "no";
+
 		$ok = $self->check_or_start(
 		    env_vars => $node_provision,
 		    samba_dcerpcd => "yes",
 		    winbindd => "yes",
 		    smbd => "yes",
+		    finish_setup => $finish_setup,
 		    child_cleanup => sub {
 			map {
 			    my $fh = $_->{STDIN_PIPE};
@@ -1052,10 +1059,12 @@ sub provision_ad_member
 		my $swrap_env = $ENV{SOCKET_WRAPPER_DIR};
 		$ENV{SOCKET_WRAPPER_DIR} = "$prefix";
 
-		# Start winbindd in offline mode
+		# Start winbindd in offline mode, the one-time
+		# setup was already done by the first start above.
 		if (not $self->check_or_start(
 			env_vars => $ret,
-			winbindd => "offline")) {
+			winbindd => "offline",
+			finish_setup => "no")) {
 			return undef;
 		}
 
@@ -2545,6 +2554,7 @@ sub check_or_start($$) {
 	my $winbindd = $args{winbindd} // "no";
 	my $smbd = $args{smbd} // "no";
 	my $samba_dcerpcd = $args{samba_dcerpcd} // "no";
+	my $finish_setup = $args{finish_setup} // "yes";
 	my $child_cleanup = $args{child_cleanup};
 
 	my $STDIN_READER;
@@ -2661,11 +2671,38 @@ sub check_or_start($$) {
 	# close the parent's read-end of the pipe
 	close($STDIN_READER);
 
-	return $self->wait_for_start($env_vars,
-				$nmbd,
-				$winbindd,
-				$smbd,
-				$samba_dcerpcd);
+	my $ok = $self->wait_for_start($env_vars,
+				       $nmbd,
+				       $winbindd,
+				       $smbd,
+				       $samba_dcerpcd);
+	if (!$ok) {
+		return $ok;
+	}
+
+	# finish_setup => "no" is used by
+	# provision_ad_member() for ad_member_offlogon,
+	# which calls check_or_start() twice on the
+	# same environment: first with winbindd => "yes"
+	# in order to fill the caches, which already runs
+	# finish_setup_after_start(), and then again with
+	# winbindd => "offline", where the one-time setup
+	# is already done and would fail if repeated.
+	#
+	# It's also used by setup_clusteredmember() for all
+	# nodes except node 0, as the group mapping database
+	# is shared between the nodes via ctdb.
+	if ($finish_setup eq "yes") {
+		$ok = $self->finish_setup_after_start($env_vars);
+		if (!$ok) {
+			teardown_env($self, $env_vars);
+			return 0;
+		}
+	}
+
+	print $self->getlog_env($env_vars);
+
+	return 1;
 }
 
 sub createuser($$$$$)
@@ -2981,7 +3018,8 @@ sub provision($$)
 	my ($gid_force_user);
 	my ($gid_jackthemapper);
 	my ($gid_jacknomapper);
-	my ($gid_systemuser);
+	my ($gid_builtinadmins);
+	my ($gid_builtinusers);
 	my ($gid_group1);
 	my ($gid_group2);
 	my ($uid_user1);
@@ -3038,7 +3076,11 @@ sub provision($$)
 	$gid_jacknomapper = $max_gid - 10;
 	$gid_group1 = $max_gid - 11;
 	$gid_group2 = $max_gid - 12;
-	$gid_systemuser = $max_gid - 13;
+	$gid_builtinadmins = $max_gid - 13;
+	# $max_gid - 14 till $max_gid - 18 are within
+	# 'idmap config ADDOMAIN : range = 65517-65521'
+	# of ad_member_idmap_nss, so we skip them.
+	$gid_builtinusers = $max_gid - 19;
 
 	##
 	## create conffile
@@ -3553,6 +3595,12 @@ sub provision($$)
 	shadow:snapdir = $shadow_tstdir/.snapshots
 	shadow:snapsharepath = share
 
+[shadow_catia]
+	path = $shadow_shrdir
+	comment = previous versions with catia stacked above shadow_copy2
+	vfs objects = catia shadow_copy2
+	shadow:mountpoint = $shadow_mntdir
+
 [shadow_fmt0]
 	comment = Testing shadow:format with default option
 	vfs object = shadow_copy2
@@ -3908,7 +3956,7 @@ bob:x:$uid_localbob:$gid_domusers:localbob gecos:/:/bin/false
 jane:x:$uid_localjane:$gid_domusers:localjane gecos:/:/bin/false
 jackthemapper:x:$uid_localjackthemapper:$gid_domusers:localjackthemaper gecos:/:/bin/false
 jacknomapper:x:$uid_localjacknomapper:$gid_domusers:localjacknomaper gecos:/:/bin/false
-systemuser:x:$uid_localsystemuser:$gid_systemuser:localsystemuser gecos:/:/bin/false
+systemuser:x:$uid_localsystemuser:$gid_builtinadmins:localsystemuser gecos:/:/bin/false
 ";
 	if ($unix_uid != 0) {
 		print PASSWD "root:x:$uid_root:$gid_root:root gecos:$prefix:/bin/false
@@ -3932,7 +3980,8 @@ jackthemappergroup:x:$gid_jackthemapper:jackthemapper
 jacknomappergroup:x:$gid_jacknomapper:jacknomapper
 group1:x:$gid_group1:user1
 group2:x:$gid_group2:user2
-systemusergroup:x:$gid_systemuser:systemuser
+builtinadmins:x:$gid_builtinadmins:systemuser
+builtinusers:x:$gid_builtinusers:
 ";
 	if ($unix_gids[0] != 0) {
 		print GROUP "root:x:$gid_root:
@@ -4163,6 +4212,24 @@ sub wait_for_start($$$$$)
 	    }
 	}
 
+	return 1;
+}
+
+#
+# One-time setup that requires the started daemons,
+# check_or_start() skips it with finish_setup => "no",
+# when an already setup environment is restarted.
+#
+# Returns 1 on success and 0 on failure, the caller
+# is responsible for calling teardown_env() on failure.
+#
+sub finish_setup_after_start($$)
+{
+	my ($self, $envvars) = @_;
+	my $cmd;
+	my $netcmd;
+	my $ret;
+
 	# Ensure we have domain users mapped.
 	$netcmd = "NSS_WRAPPER_PASSWD='$envvars->{NSS_WRAPPER_PASSWD}' ";
 	$netcmd .= "NSS_WRAPPER_GROUP='$envvars->{NSS_WRAPPER_GROUP}' ";
@@ -4173,28 +4240,28 @@ sub wait_for_start($$$$$)
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
 	}
 
 	$cmd = $netcmd . "groupmap add rid=512 unixgroup=domadmins type=domain";
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
 	}
 
 	$cmd = $netcmd . "groupmap add sid=S-1-1-0 unixgroup=everyone type=builtin";
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
 	}
 
-	$cmd = $netcmd . "groupmap add sid=S-1-5-32-544 unixgroup=systemusergroup type=builtin";
+	$cmd = $netcmd . "groupmap add sid=S-1-5-32-544 unixgroup=builtinadmins type=builtin";
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
 	}
 
 	my $systemusersid;
@@ -4209,74 +4276,91 @@ sub wait_for_start($$$$$)
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
+	}
+
+	# Ensure Domain Admins is a member of BUILTIN\Administrators,
+	# instead of relying on smbd to add it for us, which only
+	# happens if a token is created while BUILTIN\Administrators
+	# is not yet mapped and winbindd is able to allocate a gid.
+	#
+	# Note: DOMSID is the domain we're a member of
+	# and our own SAM for a DC.
+	if (defined($envvars->{DOMSID})) {
+		my $domadminssid = "$envvars->{DOMSID}-512";
+		my $is_member = 0;
+
+		# This fails if it's already a member, which can also
+		# happen in parallel by a token created by smbd, so we
+		# ignore the result and check the membership afterwards.
+		$cmd = $netcmd . "groupmap addmem S-1-5-32-544 $domadminssid";
+		system($cmd);
+
+		$cmd = $netcmd . "groupmap listmem S-1-5-32-544 |";
+		open(IN, $cmd) or die ("Unable to list BUILTIN\\Administrators members");
+		while (<IN>) {
+			chomp;
+			$is_member = 1 if ($_ eq $domadminssid);
+		}
+		close IN;
+
+		if (!$is_member) {
+			print("$domadminssid is not a member of S-1-5-32-544\n");
+			return 0;
+		}
+	}
+
+	$cmd = $netcmd . "groupmap add sid=S-1-5-32-545 unixgroup=builtinusers type=builtin";
+	$ret = system($cmd);
+	if ($ret != 0) {
+		print("\"$cmd\" failed\n");
+		return 0;
+	}
+
+	# Ensure Domain Users is a member of BUILTIN\Users,
+	# instead of relying on smbd to add it for us, which only
+	# happens if a token is created while BUILTIN\Users
+	# is not yet mapped and winbindd is able to allocate a gid.
+	#
+	# Note: DOMSID is the domain we're a member of
+	# and our own SAM for a DC.
+	if (defined($envvars->{DOMSID})) {
+		my $domuserssid = "$envvars->{DOMSID}-513";
+		my $is_member = 0;
+
+		# This fails if it's already a member, which can also
+		# happen in parallel by a token created by smbd, so we
+		# ignore the result and check the membership afterwards.
+		$cmd = $netcmd . "groupmap addmem S-1-5-32-545 $domuserssid";
+		system($cmd);
+
+		$cmd = $netcmd . "groupmap listmem S-1-5-32-545 |";
+		open(IN, $cmd) or die ("Unable to list BUILTIN\\Users members");
+		while (<IN>) {
+			chomp;
+			$is_member = 1 if ($_ eq $domuserssid);
+		}
+		close IN;
+
+		if (!$is_member) {
+			print("$domuserssid is not a member of S-1-5-32-545\n");
+			return 0;
+		}
 	}
 
 	$cmd = $netcmd . "groupmap add unixgroup=group1 type=domain";
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
+		return 0;
 	}
 
 	$cmd = $netcmd . "groupmap add unixgroup=group2 type=domain";
 	$ret = system($cmd);
 	if ($ret != 0) {
 		print("\"$cmd\" failed\n");
-		return 1;
-	}
-
-	# note: creating builtin groups requires winbindd for the
-	# unix id allocator
-	my $create_builtin_users = "no";
-	if ($winbindd eq "yes") {
-		$cmd = "SELFTEST_WINBINDD_SOCKET_DIR='$envvars->{SELFTEST_WINBINDD_SOCKET_DIR}' ";
-		$cmd .= "NSS_WRAPPER_PASSWD='$envvars->{NSS_WRAPPER_PASSWD}' ";
-		$cmd .= "NSS_WRAPPER_GROUP='$envvars->{NSS_WRAPPER_GROUP}' ";
-		$cmd .= Samba::bindir_path($self, "wbinfo") . " --sid-to-gid=S-1-5-32-545";
-		my $wbinfo_out = qx($cmd 2>&1);
-		if ($? != 0) {
-			# wbinfo doesn't give us a better error code then
-			# WBC_ERR_DOMAIN_NOT_FOUND, but at least that's
-			# different then WBC_ERR_WINBIND_NOT_AVAILABLE
-			if ($wbinfo_out !~ /WBC_ERR_DOMAIN_NOT_FOUND/) {
-				print("Failed to run \"wbinfo --sid-to-gid=S-1-5-32-545\": $wbinfo_out");
-				teardown_env($self, $envvars);
-				return 0;
-			}
-			$create_builtin_users = "yes";
-		}
-	}
-	if ($create_builtin_users eq "yes") {
-	    $cmd = "SELFTEST_WINBINDD_SOCKET_DIR='$envvars->{SELFTEST_WINBINDD_SOCKET_DIR}' ";
-	    $cmd .= "NSS_WRAPPER_PASSWD='$envvars->{NSS_WRAPPER_PASSWD}' ";
-	    $cmd .= "NSS_WRAPPER_GROUP='$envvars->{NSS_WRAPPER_GROUP}' ";
-	    $cmd .= Samba::bindir_path($self, "net") . " $envvars->{CONFIGURATION} ";
-	    $cmd .= "sam createbuiltingroup Users";
-	    $ret = system($cmd);
-	    if ($ret != 0) {
-	        print "Failed to create BUILTIN\\Users group\n";
-		teardown_env($self, $envvars);
-	        return 0;
-	    }
-
-	    $cmd = Samba::bindir_path($self, "net") . " $envvars->{CONFIGURATION} ";
-	    $cmd .= "cache del IDMAP/SID2XID/S-1-5-32-545";
-	    system($cmd);
-
-	    $cmd = "SELFTEST_WINBINDD_SOCKET_DIR='$envvars->{SELFTEST_WINBINDD_SOCKET_DIR}' ";
-	    $cmd .= "NSS_WRAPPER_PASSWD='$envvars->{NSS_WRAPPER_PASSWD}' ";
-	    $cmd .= "NSS_WRAPPER_GROUP='$envvars->{NSS_WRAPPER_GROUP}' ";
-	    $cmd .= Samba::bindir_path($self, "wbinfo") . " --sid-to-gid=S-1-5-32-545";
-	    $ret = system($cmd);
-	    if ($ret != 0) {
-		print "Missing \"BUILTIN\\Users\", did net sam createbuiltingroup Users fail?\n";
-		teardown_env($self, $envvars);
 		return 0;
-	    }
 	}
-
-	print $self->getlog_env($envvars);
 
 	return 1;
 }

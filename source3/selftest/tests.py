@@ -1239,6 +1239,8 @@ for t in tests:
         # Certain tests fail when run against ad_member with MIT kerberos because the private krb5.conf overrides the provisioned lib/krb5.conf,
         # ad_member_idmap_rid sets "create krb5.conf = no"
         plansmbtorture4testsuite(t, "ad_member_idmap_rid", '//$SERVER/tmp -k yes -U$DC_USERNAME@$REALM%$DC_PASSWORD', 'krb5')
+        # bind_shutdown needs a share with 'delay_inject:pread_send'
+        plansmbtorture4testsuite("smb2.session.bind_shutdown", "fileserver", '//$SERVER_IP/tmp -U$USERNAME%$PASSWORD --option=torture:aio_delay_inject_share=aio_delay_inject')
     elif t == "smb2.session-require-signing":
         plansmbtorture4testsuite(t, "ad_member_idmap_rid", '//$SERVER_IP/tmp -U$DC_USERNAME@$REALM%$DC_PASSWORD')
     elif t == "rpc.lsa":
@@ -1743,8 +1745,15 @@ plantestsuite("samba3.blackbox.smb1_lanman_plaintext", "nt4_member:local",
 plantestsuite("samba3.blackbox.winbind_ignore_domain", "ad_member_idmap_ad:local",
               [os.path.join(samba3srcdir, "script/tests/test_winbind_ignore_domains.sh")])
 
+planpythontestsuite("nt4_dc:local", "samba.tests.blackbox.durable_file_id",
+                    name="samba3.blackbox.durable_file_id")
+
 plantestsuite("samba3.blackbox.durable_v2_delay", "simpleserver:local",
               [os.path.join(samba3srcdir, "script/tests/test_durable_handle_reconnect.sh")])
+
+plantestsuite("samba3.blackbox.replay_cache_records", "nt4_dc:local",
+              [os.path.join(samba3srcdir, "script/tests/test_replay_cache_records.sh"),
+               '$SERVER_IP', 'durable', '$USERNAME', '$PASSWORD', '$LOCK_DIR'])
 
 plantestsuite("samba3.blackbox.net_cache_samlogon", "ad_member:local",
               [os.path.join(samba3srcdir, "script/tests/test_net_cache_samlogon.sh"),
@@ -2071,3 +2080,4 @@ planpythontestsuite("fileserver_smb1", "samba.tests.smb3unix")
 planpythontestsuite("fileserver_smb1", "samba.tests.reparsepoints")
 planpythontestsuite("fileserver_smb1", "samba.tests.smb2symlink")
 planpythontestsuite("fileserver_smb1", "samba.tests.smb1posix")
+planpythontestsuite("fileserver_smb1", "samba.tests.libsmb_lock")
