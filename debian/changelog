@@ -1,3 +1,9 @@
+samba (2:4.25.4-1arter97) nodistro; urgency=medium
+
+  * 4.25.4
+
+ -- Juhyung Park <qkrwngud825@gmail.com>  Thu, 17 Dec 2026 22:26:00 +0900
+
 samba (2:4.25.3-0arter97) nodistro; urgency=medium
 
   * 4.25.3
